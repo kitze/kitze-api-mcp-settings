@@ -133,18 +133,18 @@ describe("McpEndpointCards", () => {
   it("renders default endpoints, switches between Cursor and Claude Desktop JSON, toggles OAuth, and copies snippets", async () => {
     render(
       <McpEndpointCards
-        baseUrl="https://demo.kitze.casa"
+        baseUrl="https://demo.example.com"
         serverName="Kitze Demo"
         apiKey="zts_live_token"
       />,
     );
 
     expect(
-      screen.getByText("https://demo.kitze.casa/api/mcp"),
+      screen.getByText("https://demo.example.com/api/mcp"),
     ).toBeTruthy();
     expect(
       screen.getByText(
-        "https://demo.kitze.casa/.well-known/oauth-authorization-server",
+        "https://demo.example.com/.well-known/oauth-authorization-server",
       ),
     ).toBeTruthy();
 

@@ -1,6 +1,6 @@
 {
   "name": "@kitze/api-mcp-settings",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Framework-agnostic React 19 developer settings UI: API keys CRUD with one-time secret reveal, MCP/OAuth/OpenAPI copy cards, and BYOK AI provider vault",
   "type": "module",
   "sideEffects": false,

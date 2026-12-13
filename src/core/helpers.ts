@@ -186,11 +186,16 @@ export interface DefaultEndpointsOptions {
   openApiPath?: string | null;
 }
 
+export function joinEndpointPath(base: string, path: string): string {
+  const normalizedBase = base.replace(/\/+$/, "");
+  const normalizedPath = path.replace(/^\/+/, "");
+  return normalizedPath ? `${normalizedBase}/${normalizedPath}` : normalizedBase;
+}
+
 export function buildDefaultEndpoints(
   baseUrl: string,
   options: DefaultEndpointsOptions = {},
 ): EndpointDescriptor[] {
-  const origin = baseUrl.replace(/\/+$/, "");
   const endpoints: EndpointDescriptor[] = [];
 
   const mcpPath = options.mcpPath ?? "/api/mcp";
@@ -198,7 +203,7 @@ export function buildDefaultEndpoints(
     id: "mcp",
     kind: "mcp",
     label: "MCP Server (OAuth 2.1 / API Key)",
-    url: `${origin}${mcpPath}`,
+    url: joinEndpointPath(baseUrl, mcpPath),
     badge: "MCP",
   });
 
@@ -209,7 +214,7 @@ export function buildDefaultEndpoints(
       id: "oauth",
       kind: "oauth",
       label: "OAuth 2.1 Discovery Metadata",
-      url: `${origin}${oauthPath}`,
+      url: joinEndpointPath(baseUrl, oauthPath),
       external: true,
       badge: "OAuth 2.1",
     });
@@ -221,7 +226,7 @@ export function buildDefaultEndpoints(
       id: "rest",
       kind: "rest",
       label: "REST API Base",
-      url: `${origin}${restPath}`,
+      url: joinEndpointPath(baseUrl, restPath),
       badge: "REST",
     });
   }
@@ -232,7 +237,7 @@ export function buildDefaultEndpoints(
       id: "docs",
       kind: "docs",
       label: "Interactive API Docs (Scalar)",
-      url: `${origin}${docsPath}`,
+      url: joinEndpointPath(baseUrl, docsPath),
       external: true,
       badge: "Scalar",
     });
@@ -244,7 +249,7 @@ export function buildDefaultEndpoints(
       id: "openapi",
       kind: "openapi",
       label: "OpenAPI 3.1 Spec (JSON)",
-      url: `${origin}${openApiPath}`,
+      url: joinEndpointPath(baseUrl, openApiPath),
       external: true,
       badge: "OpenAPI",
     });

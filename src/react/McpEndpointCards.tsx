@@ -4,11 +4,12 @@ import {
   buildDefaultEndpoints,
   formatClaudeDesktopConfig,
   formatCursorMcpConfig,
+  joinEndpointPath,
   type DefaultEndpointsOptions,
 } from "../core/helpers";
 import type { EndpointDescriptor, McpConfigOptions } from "../core/types";
 import { CheckIcon, CodeIcon, CopyIcon, ExternalLinkIcon } from "./icons";
-import { copyToClipboard, cx } from "./primitives";
+import { copyToClipboard, cx, invokeObserver } from "./primitives";
 
 export interface McpEndpointCardsClassNames {
   root?: string;
@@ -68,10 +69,24 @@ export function McpEndpointCards({
   const [authMode, setAuthMode] = React.useState<"api-key" | "oauth">(
     defaultAuthMode,
   );
-  const [copiedId, setCopiedId] = React.useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
+  const [copyError, setCopyError] = React.useState<string | null>(null);
+  const copyTimerRef = React.useRef<number | null>(null);
+  const mountedRef = React.useRef(true);
+
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const endpoints = React.useMemo<readonly EndpointDescriptor[]>(() => {
-    if (endpointsProp && endpointsProp.length > 0) {
+    if (endpointsProp !== undefined) {
       return endpointsProp;
     }
     if (!baseUrl) {
@@ -89,7 +104,7 @@ export function McpEndpointCards({
       return mcpDescriptor.url;
     }
     if (baseUrl) {
-      return `${baseUrl.replace(/\/+$/, "")}${endpointPaths?.mcpPath ?? "/api/mcp"}`;
+      return joinEndpointPath(baseUrl, endpointPaths?.mcpPath ?? "/api/mcp");
     }
     return "https://example.com/api/mcp";
   }, [mcpUrlProp, endpoints, baseUrl, endpointPaths?.mcpPath]);
@@ -123,15 +138,38 @@ export function McpEndpointCards({
 
   const snippetFilename =
     clientTab === "cursor" ? ".cursor/mcp.json" : "claude_desktop_config.json";
+  const snippetCopyKey = `snippet:${clientTab}:${authMode}:${snippetText}`;
 
-  const handleCopy = async (value: string, id: string, label: string) => {
+  React.useEffect(() => {
+    setCopiedKey((current) =>
+      current && current.startsWith("snippet:") && current !== snippetCopyKey
+        ? null
+        : current,
+    );
+  }, [snippetCopyKey]);
+
+  const handleCopy = async (value: string, key: string, label: string) => {
     const ok = await copyToClipboard(value);
+    if (!mountedRef.current) {
+      return;
+    }
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
     if (ok) {
-      setCopiedId(id);
-      onCopy?.(value, label);
-      window.setTimeout(() => {
-        setCopiedId((current) => (current === id ? null : current));
+      setCopyError(null);
+      setCopiedKey(key);
+      invokeObserver(() => onCopy?.(value, label));
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        if (mountedRef.current) {
+          setCopiedKey((current) => (current === key ? null : current));
+        }
       }, 1800);
+    } else {
+      setCopiedKey(null);
+      setCopyError(`Could not copy ${label}. Please copy it manually.`);
     }
   };
 
@@ -164,6 +202,15 @@ export function McpEndpointCards({
       </div>
 
       <div className="space-y-5 p-5">
+        {copyError && (
+          <div
+            role="alert"
+            className="rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300"
+          >
+            {copyError}
+          </div>
+        )}
+
         {endpoints.length > 0 && (
           <div
             data-slot="mcp-endpoints-grid"
@@ -171,6 +218,7 @@ export function McpEndpointCards({
           >
             {endpoints.map((ep) => {
               const id = ep.id ?? ep.url;
+              const epCopyKey = `ep:${id}:${ep.url}`;
               return (
                 <div
                   key={id}
@@ -212,11 +260,11 @@ export function McpEndpointCards({
                       type="button"
                       aria-label={`Copy ${ep.label}`}
                       onClick={() => {
-                        void handleCopy(ep.url, `ep-${id}`, ep.label);
+                        void handleCopy(ep.url, epCopyKey, ep.label);
                       }}
                       className="inline-flex size-7 items-center justify-center rounded-md text-neutral-500 transition-colors hover:bg-neutral-100 hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-neutral-100"
                     >
-                      {copiedId === `ep-${id}` ? (
+                      {copiedKey === epCopyKey ? (
                         <CheckIcon className="size-3.5 text-emerald-500" />
                       ) : (
                         <CopyIcon className="size-3.5" />
@@ -243,7 +291,10 @@ export function McpEndpointCards({
                 type="button"
                 role="tab"
                 aria-selected={clientTab === "cursor"}
-                onClick={() => setClientTab("cursor")}
+                onClick={() => {
+                  setClientTab("cursor");
+                  setCopyError(null);
+                }}
                 className={cx(
                   "rounded-md px-2.5 py-1 font-medium transition-colors",
                   clientTab === "cursor"
@@ -257,7 +308,10 @@ export function McpEndpointCards({
                 type="button"
                 role="tab"
                 aria-selected={clientTab === "claude-desktop"}
-                onClick={() => setClientTab("claude-desktop")}
+                onClick={() => {
+                  setClientTab("claude-desktop");
+                  setCopyError(null);
+                }}
                 className={cx(
                   "rounded-md px-2.5 py-1 font-medium transition-colors",
                   clientTab === "claude-desktop"
@@ -274,7 +328,10 @@ export function McpEndpointCards({
                 <div className="inline-flex rounded-lg border border-neutral-200 p-0.5 text-[11px] dark:border-neutral-800">
                   <button
                     type="button"
-                    onClick={() => setAuthMode("api-key")}
+                    onClick={() => {
+                      setAuthMode("api-key");
+                      setCopyError(null);
+                    }}
                     className={cx(
                       "rounded-md px-2 py-0.5 font-medium",
                       authMode === "api-key"
@@ -286,7 +343,10 @@ export function McpEndpointCards({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setAuthMode("oauth")}
+                    onClick={() => {
+                      setAuthMode("oauth");
+                      setCopyError(null);
+                    }}
                     className={cx(
                       "rounded-md px-2 py-0.5 font-medium",
                       authMode === "oauth"
@@ -303,11 +363,11 @@ export function McpEndpointCards({
                 type="button"
                 data-slot="mcp-copy-snippet"
                 onClick={() => {
-                  void handleCopy(snippetText, "snippet", snippetFilename);
+                  void handleCopy(snippetText, snippetCopyKey, snippetFilename);
                 }}
                 className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-neutral-300 bg-white px-2.5 text-xs font-medium text-neutral-900 transition-colors hover:bg-neutral-50 dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-100 dark:hover:bg-neutral-800"
               >
-                {copiedId === "snippet" ? (
+                {copiedKey === snippetCopyKey ? (
                   <>
                     <CheckIcon className="size-3.5 text-emerald-500" />
                     <span>Copied</span>

@@ -15,7 +15,12 @@ import {
   ShieldCheckIcon,
   TrashIcon,
 } from "./icons";
-import { SettingsDialog, cx } from "./primitives";
+import {
+  SettingsDialog,
+  areProvidersEqual,
+  cx,
+  invokeObserver,
+} from "./primitives";
 
 export interface AiProviderVaultClassNames {
   root?: string;
@@ -32,6 +37,7 @@ export interface AiProviderVaultProps {
   title?: React.ReactNode;
   description?: React.ReactNode;
   securityNote?: React.ReactNode;
+  onProvidersChange?: (providers: AiProviderSummary[]) => void;
   onProviderSaved?: (
     provider: AiProviderSummary,
     result?: SaveProviderKeyResult | void,
@@ -59,32 +65,93 @@ export function AiProviderVault({
   title = "BYOK AI Providers",
   description = "Bring your own API keys for AI model providers. Keys are encrypted at rest and never returned in plaintext.",
   securityNote = "Zero plaintext exposure: once encrypted, only the trailing 4 characters (last4) are retained for identification. Rotate or remove any key at any time.",
+  onProvidersChange,
   onProviderSaved,
   onProviderRemoved,
   className,
   classNames,
 }: AiProviderVaultProps): React.ReactElement {
+  const apiKeyInputId = React.useId();
+
   const [items, setItems] = React.useState<AiProviderSummary[]>(() => [
     ...providers,
   ]);
+  const itemsRef = React.useRef<AiProviderSummary[]>(items);
+  const prevPropProvidersRef =
+    React.useRef<readonly AiProviderSummary[]>(providers);
+
   React.useEffect(() => {
-    setItems([...providers]);
+    if (!areProvidersEqual(prevPropProvidersRef.current, providers)) {
+      prevPropProvidersRef.current = providers;
+      const next = [...providers];
+      itemsRef.current = next;
+      setItems(next);
+    }
   }, [providers]);
+
+  const commitItems = (
+    updater: (prev: AiProviderSummary[]) => AiProviderSummary[],
+  ) => {
+    const next = updater(itemsRef.current);
+    itemsRef.current = next;
+    setItems(next);
+    invokeObserver(() => onProvidersChange?.(next));
+  };
 
   const [editing, setEditing] = React.useState<AiProviderSummary | null>(null);
   const [apiKeyInput, setApiKeyInput] = React.useState("");
   const [saving, setSaving] = React.useState(false);
+  const [saveErrorMessage, setSaveErrorMessage] = React.useState<string | null>(
+    null,
+  );
 
   const [removing, setRemoving] = React.useState<AiProviderSummary | null>(
     null,
   );
   const [deleting, setDeleting] = React.useState(false);
-  const [errorMessage, setErrorMessage] = React.useState<string | null>(null);
+  const [removeErrorMessage, setRemoveErrorMessage] = React.useState<
+    string | null
+  >(null);
+
+  const saveGenRef = React.useRef(0);
+  const removeGenRef = React.useRef(0);
 
   const openSaveDialog = (provider: AiProviderSummary) => {
+    if (saving) {
+      return;
+    }
+    saveGenRef.current += 1;
     setEditing(provider);
     setApiKeyInput("");
-    setErrorMessage(null);
+    setSaveErrorMessage(null);
+  };
+
+  const closeSaveDialog = () => {
+    if (saving) {
+      return;
+    }
+    saveGenRef.current += 1;
+    setEditing(null);
+    setApiKeyInput("");
+    setSaveErrorMessage(null);
+  };
+
+  const openRemoveDialog = (provider: AiProviderSummary) => {
+    if (deleting) {
+      return;
+    }
+    removeGenRef.current += 1;
+    setRemoving(provider);
+    setRemoveErrorMessage(null);
+  };
+
+  const closeRemoveDialog = () => {
+    if (deleting) {
+      return;
+    }
+    removeGenRef.current += 1;
+    setRemoving(null);
+    setRemoveErrorMessage(null);
   };
 
   const handleSave = async (event: React.FormEvent) => {
@@ -94,46 +161,57 @@ export function AiProviderVault({
       return;
     }
 
+    const target = editing;
+    const gen = saveGenRef.current;
     setSaving(true);
-    setErrorMessage(null);
+    setSaveErrorMessage(null);
 
+    let result: SaveProviderKeyResult | void;
     try {
-      const result = await adapter.saveKey({
-        provider: editing.provider,
+      result = await adapter.saveKey({
+        provider: target.provider,
         apiKey: trimmed,
       });
-      const derivedLast4 =
-        result && typeof result === "object" && "last4" in result
-          ? result.last4
-          : trimmed.slice(-4);
-      const updatedAt =
-        result && typeof result === "object" && "updatedAt" in result
-          ? (result.updatedAt ?? new Date().toISOString())
-          : new Date().toISOString();
+    } catch (err) {
+      if (saveGenRef.current === gen) {
+        setSaveErrorMessage(
+          err instanceof Error ? err.message : "Failed to save provider key.",
+        );
+        setSaving(false);
+      }
+      return;
+    }
 
-      setItems((prev) =>
-        prev.map((item) =>
-          item.provider === editing.provider
-            ? {
-                ...item,
-                configuredByUser: true,
-                last4: derivedLast4,
-                updatedAt,
-              }
-            : item,
-        ),
-      );
+    const derivedLast4 =
+      result && typeof result === "object" && "last4" in result
+        ? result.last4
+        : trimmed.slice(-4);
+    const updatedAt =
+      result && typeof result === "object" && "updatedAt" in result
+        ? (result.updatedAt ?? new Date().toISOString())
+        : new Date().toISOString();
 
-      onProviderSaved?.(editing, result);
+    commitItems((prev) =>
+      prev.map((item) =>
+        item.provider === target.provider
+          ? {
+              ...item,
+              configuredByUser: true,
+              last4: derivedLast4,
+              updatedAt,
+            }
+          : item,
+      ),
+    );
+
+    if (saveGenRef.current === gen) {
       setApiKeyInput("");
       setEditing(null);
-    } catch (err) {
-      setErrorMessage(
-        err instanceof Error ? err.message : "Failed to save provider key.",
-      );
-    } finally {
+      setSaveErrorMessage(null);
       setSaving(false);
     }
+
+    invokeObserver(() => onProviderSaved?.(target, result));
   };
 
   const handleConfirmRemove = async () => {
@@ -141,32 +219,43 @@ export function AiProviderVault({
       return;
     }
 
+    const target = removing;
+    const gen = removeGenRef.current;
     setDeleting(true);
-    setErrorMessage(null);
+    setRemoveErrorMessage(null);
 
     try {
-      await adapter.removeKey(removing.provider);
-      setItems((prev) =>
-        prev.map((item) =>
-          item.provider === removing.provider
-            ? {
-                ...item,
-                configuredByUser: false,
-                last4: null,
-                updatedAt: null,
-              }
-            : item,
-        ),
-      );
-      onProviderRemoved?.(removing);
-      setRemoving(null);
+      await adapter.removeKey(target.provider);
     } catch (err) {
-      setErrorMessage(
-        err instanceof Error ? err.message : "Could not remove provider key.",
-      );
-    } finally {
+      if (removeGenRef.current === gen) {
+        setRemoveErrorMessage(
+          err instanceof Error ? err.message : "Could not remove provider key.",
+        );
+        setDeleting(false);
+      }
+      return;
+    }
+
+    commitItems((prev) =>
+      prev.map((item) =>
+        item.provider === target.provider
+          ? {
+              ...item,
+              configuredByUser: false,
+              last4: null,
+              updatedAt: null,
+            }
+          : item,
+      ),
+    );
+
+    if (removeGenRef.current === gen) {
+      setRemoving(null);
+      setRemoveErrorMessage(null);
       setDeleting(false);
     }
+
+    invokeObserver(() => onProviderRemoved?.(target));
   };
 
   const editingHint = editing
@@ -205,18 +294,6 @@ export function AiProviderVault({
       </div>
 
       <div className={cx("space-y-3 p-5", classNames?.list)}>
-        {errorMessage && (
-          <div
-            role="alert"
-            className={cx(
-              "rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300",
-              classNames?.error,
-            )}
-          >
-            {errorMessage}
-          </div>
-        )}
-
         {items.map((item) => {
           const hint = DEFAULT_AI_PROVIDER_HINTS[item.provider.toLowerCase()];
           const capabilities = item.capabilities ?? hint?.capabilities ?? [];
@@ -257,7 +334,7 @@ export function AiProviderVault({
                     </span>
                   )}
 
-                  {item.configuredByServer && (
+                  {item.configuredByServer && !item.configuredByUser && (
                     <span className="inline-flex rounded-full bg-neutral-100 px-2.5 py-0.5 text-[11px] font-medium text-neutral-700 dark:bg-neutral-800 dark:text-neutral-300">
                       Server Fallback Active
                     </span>
@@ -317,7 +394,7 @@ export function AiProviderVault({
                   <button
                     type="button"
                     aria-label={`Remove ${item.label} key`}
-                    onClick={() => setRemoving(item)}
+                    onClick={() => openRemoveDialog(item)}
                     className="inline-flex size-8 items-center justify-center rounded-lg text-neutral-500 transition-colors hover:bg-red-50 hover:text-red-600 dark:text-neutral-400 dark:hover:bg-red-950/40 dark:hover:text-red-300"
                   >
                     <TrashIcon className="size-4" />
@@ -347,10 +424,11 @@ export function AiProviderVault({
         open={Boolean(editing)}
         onOpenChange={(open) => {
           if (!open) {
-            setEditing(null);
-            setApiKeyInput("");
+            closeSaveDialog();
           }
         }}
+        closeOnOverlayClick={!saving}
+        closeOnEscape={!saving}
         title={
           editing
             ? `${editing.configuredByUser ? "Rotate" : "Add"} ${editing.label} API Key`
@@ -358,6 +436,17 @@ export function AiProviderVault({
         }
         description="Your key will be encrypted immediately at rest on the server."
       >
+        {saveErrorMessage && (
+          <div
+            role="alert"
+            className={cx(
+              "mb-4 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300",
+              classNames?.error,
+            )}
+          >
+            {saveErrorMessage}
+          </div>
+        )}
         <form
           onSubmit={(event) => {
             void handleSave(event);
@@ -367,7 +456,7 @@ export function AiProviderVault({
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
               <label
-                htmlFor="byok-provider-api-key"
+                htmlFor={apiKeyInputId}
                 className="text-sm font-medium text-neutral-900 dark:text-neutral-100"
               >
                 API Key
@@ -385,7 +474,7 @@ export function AiProviderVault({
             </div>
 
             <input
-              id="byok-provider-api-key"
+              id={apiKeyInputId}
               type="password"
               required
               autoComplete="off"
@@ -399,10 +488,8 @@ export function AiProviderVault({
           <div className="flex justify-end gap-2">
             <button
               type="button"
-              onClick={() => {
-                setEditing(null);
-                setApiKeyInput("");
-              }}
+              disabled={saving}
+              onClick={closeSaveDialog}
               className={BTN_OUTLINE}
             >
               Cancel
@@ -424,9 +511,11 @@ export function AiProviderVault({
         open={Boolean(removing)}
         onOpenChange={(open) => {
           if (!open) {
-            setRemoving(null);
+            closeRemoveDialog();
           }
         }}
+        closeOnOverlayClick={!deleting}
+        closeOnEscape={!deleting}
         title="Remove encrypted API key?"
         description={
           removing
@@ -434,10 +523,22 @@ export function AiProviderVault({
             : undefined
         }
       >
+        {removeErrorMessage && (
+          <div
+            role="alert"
+            className={cx(
+              "mb-4 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300",
+              classNames?.error,
+            )}
+          >
+            {removeErrorMessage}
+          </div>
+        )}
         <div className="flex justify-end gap-2">
           <button
             type="button"
-            onClick={() => setRemoving(null)}
+            disabled={deleting}
+            onClick={closeRemoveDialog}
             className={BTN_OUTLINE}
           >
             Cancel

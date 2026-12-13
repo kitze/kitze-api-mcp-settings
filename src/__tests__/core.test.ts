@@ -7,6 +7,7 @@ import {
   formatClaudeDesktopConfig,
   formatCursorMcpConfig,
   isApiKeyExpired,
+  joinEndpointPath,
   maskApiKey,
   slugifyServerName,
 } from "../core";
@@ -117,5 +118,41 @@ describe("@kitze/api-mcp-settings core", () => {
     expect(isApiKeyExpired("2026-12-05T00:00:00.000Z", now)).toBe(true);
     expect(isApiKeyExpired("2026-12-07T00:00:00.000Z", now)).toBe(false);
     expect(isApiKeyExpired(null, now)).toBe(false);
+  });
+
+  it("normalizes endpoint path joining across slash combinations and path prefixes", () => {
+    expect(joinEndpointPath("https://app.example.com", "api/mcp")).toBe(
+      "https://app.example.com/api/mcp",
+    );
+    expect(joinEndpointPath("https://app.example.com/", "/api/mcp")).toBe(
+      "https://app.example.com/api/mcp",
+    );
+    expect(joinEndpointPath("https://app.example.com///", "///api/mcp")).toBe(
+      "https://app.example.com/api/mcp",
+    );
+    expect(joinEndpointPath("https://app.example.com/", "")).toBe(
+      "https://app.example.com",
+    );
+    expect(joinEndpointPath("https://app.example.com/subpath/", "api/mcp")).toBe(
+      "https://app.example.com/subpath/api/mcp",
+    );
+
+    const customEndpoints = buildDefaultEndpoints(
+      "https://app.example.com/tenant",
+      {
+        mcpPath: "api/mcp",
+        oauthMetadataPath: ".well-known/oauth-authorization-server",
+        restPath: "v1/rest",
+        docsPath: "docs",
+        openApiPath: "openapi.json",
+      },
+    );
+    expect(customEndpoints.map((e) => e.url)).toEqual([
+      "https://app.example.com/tenant/api/mcp",
+      "https://app.example.com/tenant/.well-known/oauth-authorization-server",
+      "https://app.example.com/tenant/v1/rest",
+      "https://app.example.com/tenant/docs",
+      "https://app.example.com/tenant/openapi.json",
+    ]);
   });
 });

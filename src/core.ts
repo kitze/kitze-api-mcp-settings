@@ -26,6 +26,7 @@ export {
   formatClaudeDesktopConfig,
   formatCursorMcpConfig,
   isApiKeyExpired,
+  joinEndpointPath,
   maskApiKey,
   slugifyServerName,
 } from "./core/helpers";

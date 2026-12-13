@@ -16,7 +16,13 @@ import {
   ShieldAlertIcon,
   TrashIcon,
 } from "./icons";
-import { SettingsDialog, copyToClipboard, cx } from "./primitives";
+import {
+  SettingsDialog,
+  areApiKeysEqual,
+  copyToClipboard,
+  cx,
+  invokeObserver,
+} from "./primitives";
 
 export interface ApiKeysManagerClassNames {
   root?: string;
@@ -39,6 +45,13 @@ export interface ApiKeysManagerProps {
   description?: React.ReactNode;
   emptyTitle?: React.ReactNode;
   emptyDescription?: React.ReactNode;
+  /** Locale used for deterministic number and date formatting. @default "en-US" */
+  locale?: string;
+  /** IANA timezone used for deterministic expiration date formatting. @default "UTC" */
+  timeZone?: string;
+  /** Optional deterministic timestamp (ms since epoch) used during initial SSR render. */
+  initialNow?: number;
+  onApiKeysChange?: (apiKeys: ApiKeyRecord[]) => void;
   onKeyCreated?: (result: CreateApiKeyResult) => void;
   onKeyRevoked?: (record: ApiKeyRecord) => void;
   onKeyToggled?: (record: ApiKeyRecord, enabled: boolean) => void;
@@ -60,6 +73,39 @@ const DEFAULT_EXPIRATIONS: readonly ApiKeyExpirationOption[] = [
   { label: "90 days", days: 90 },
   { label: "1 year", days: 365 },
 ];
+
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+function resolveExpirationDays(
+  options: readonly ApiKeyExpirationOption[],
+  preferred: number | null,
+): number | null {
+  if (options.some((option) => option.days === preferred)) {
+    return preferred;
+  }
+  return options.length > 0 ? options[0]!.days : preferred;
+}
+
+function formatRequestCount(count: number, locale: string): string {
+  return new Intl.NumberFormat(locale).format(count);
+}
+
+function formatExpirationDate(
+  isoString: string,
+  locale: string,
+  timeZone: string,
+): string {
+  const ts = Date.parse(isoString);
+  if (!Number.isFinite(ts)) {
+    return isoString;
+  }
+  return new Intl.DateTimeFormat(locale, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    timeZone,
+  }).format(new Date(ts));
+}
 
 const INPUT_CLASS =
   "h-9 w-full rounded-lg border border-neutral-300 bg-white px-3 text-sm text-neutral-900 placeholder:text-neutral-400 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-neutral-900 dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-100";
@@ -85,6 +131,10 @@ export function ApiKeysManager({
   description,
   emptyTitle = "No API keys yet",
   emptyDescription = "Create a scoped API key to call REST endpoints or connect an MCP client.",
+  locale = "en-US",
+  timeZone = "UTC",
+  initialNow,
+  onApiKeysChange,
   onKeyCreated,
   onKeyRevoked,
   onKeyToggled,
@@ -92,10 +142,73 @@ export function ApiKeysManager({
   className,
   classNames,
 }: ApiKeysManagerProps): React.ReactElement {
+  const keyNameId = React.useId();
+  const expirationId = React.useId();
+
   const [items, setItems] = React.useState<ApiKeyRecord[]>(() => [...apiKeys]);
+  const itemsRef = React.useRef<ApiKeyRecord[]>(items);
+  const prevPropApiKeysRef = React.useRef<readonly ApiKeyRecord[]>(apiKeys);
+
   React.useEffect(() => {
-    setItems([...apiKeys]);
+    if (!areApiKeysEqual(prevPropApiKeysRef.current, apiKeys)) {
+      prevPropApiKeysRef.current = apiKeys;
+      const next = [...apiKeys];
+      itemsRef.current = next;
+      setItems(next);
+    }
   }, [apiKeys]);
+
+  const commitItems = (updater: (prev: ApiKeyRecord[]) => ApiKeyRecord[]) => {
+    const next = updater(itemsRef.current);
+    itemsRef.current = next;
+    setItems(next);
+    invokeObserver(() => onApiKeysChange?.(next));
+  };
+
+  const [now, setNow] = React.useState<number | null>(() => initialNow ?? null);
+
+  React.useEffect(() => {
+    if (now === null) {
+      setNow(Date.now());
+      return;
+    }
+
+    let nextExpirationTs = Number.POSITIVE_INFINITY;
+    for (const record of items) {
+      if (!record.expiresAt) {
+        continue;
+      }
+      const ts = Date.parse(record.expiresAt);
+      if (Number.isFinite(ts) && ts > now && ts < nextExpirationTs) {
+        nextExpirationTs = ts;
+      }
+    }
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        setNow(Date.now());
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    let timerId: number | null = null;
+    if (Number.isFinite(nextExpirationTs)) {
+      const delay = Math.min(
+        Math.max(1, nextExpirationTs - now),
+        MAX_TIMEOUT_MS,
+      );
+      timerId = window.setTimeout(() => {
+        setNow(Date.now());
+      }, delay);
+    }
+
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, [items, now]);
 
   const initialSelectedScopes = React.useMemo(() => {
     if (defaultScopes && defaultScopes.length > 0) {
@@ -104,16 +217,38 @@ export function ApiKeysManager({
     return availableScopes.map((s) => s.id);
   }, [defaultScopes, availableScopes]);
 
+  const resolvedDefaultExpiration = React.useMemo(
+    () => resolveExpirationDays(expirationOptions, defaultExpirationDays),
+    [expirationOptions, defaultExpirationDays],
+  );
+
   const [createOpen, setCreateOpen] = React.useState(false);
   const [keyName, setKeyName] = React.useState("");
   const [selectedScopes, setSelectedScopes] = React.useState<string[]>(
     initialSelectedScopes,
   );
   const [expiresInDays, setExpiresInDays] = React.useState<number | null>(
-    defaultExpirationDays,
+    () => resolvedDefaultExpiration,
   );
   const [creating, setCreating] = React.useState(false);
-  const [errorMessage, setErrorMessage] = React.useState<string | null>(null);
+  const [listErrorMessage, setListErrorMessage] = React.useState<string | null>(
+    null,
+  );
+  const [createErrorMessage, setCreateErrorMessage] = React.useState<
+    string | null
+  >(null);
+  const [revokeErrorMessage, setRevokeErrorMessage] = React.useState<
+    string | null
+  >(null);
+
+  React.useEffect(() => {
+    if (
+      expirationOptions.length > 0 &&
+      !expirationOptions.some((option) => option.days === expiresInDays)
+    ) {
+      setExpiresInDays(resolvedDefaultExpiration);
+    }
+  }, [expirationOptions, expiresInDays, resolvedDefaultExpiration]);
 
   // One-time plaintext reveal state
   const [createdKey, setCreatedKey] = React.useState<string | null>(null);
@@ -126,30 +261,58 @@ export function ApiKeysManager({
     null,
   );
   const [revoking, setRevoking] = React.useState(false);
-  const [togglingId, setTogglingId] = React.useState<string | number | null>(
-    null,
-  );
+  const [togglingIds, setTogglingIds] = React.useState<
+    ReadonlySet<string | number>
+  >(() => new Set());
+  const togglingIdsRef = React.useRef<Set<string | number>>(new Set());
+
+  const createGenRef = React.useRef(0);
+  const revokeGenRef = React.useRef(0);
 
   const openCreateModal = () => {
+    createGenRef.current += 1;
     setCreatedKey(null);
     setHasCopiedSecret(false);
     setConfirmDismissUnCopied(false);
     setKeyName("");
     setSelectedScopes(initialSelectedScopes);
-    setExpiresInDays(defaultExpirationDays);
-    setErrorMessage(null);
+    setExpiresInDays(resolvedDefaultExpiration);
+    setCreateErrorMessage(null);
     setCreateOpen(true);
   };
 
   const requestCloseCreateModal = (force = false) => {
+    if (creating) {
+      return;
+    }
     if (createdKey && !hasCopiedSecret && !force) {
       setConfirmDismissUnCopied(true);
       return;
     }
+    createGenRef.current += 1;
     setCreateOpen(false);
     setCreatedKey(null);
     setHasCopiedSecret(false);
     setConfirmDismissUnCopied(false);
+    setCreateErrorMessage(null);
+  };
+
+  const openRevokeModal = (record: ApiKeyRecord) => {
+    if (revoking) {
+      return;
+    }
+    revokeGenRef.current += 1;
+    setRevokeErrorMessage(null);
+    setRevokeTarget(record);
+  };
+
+  const closeRevokeModal = () => {
+    if (revoking) {
+      return;
+    }
+    revokeGenRef.current += 1;
+    setRevokeTarget(null);
+    setRevokeErrorMessage(null);
   };
 
   const toggleScope = (scopeId: string) => {
@@ -167,31 +330,46 @@ export function ApiKeysManager({
       return;
     }
 
+    const gen = createGenRef.current;
+    const submittedExpiration = resolveExpirationDays(
+      expirationOptions,
+      expiresInDays,
+    );
     setCreating(true);
-    setErrorMessage(null);
+    setCreateErrorMessage(null);
 
+    let result: CreateApiKeyResult;
     try {
-      const result = await adapter.createKey({
+      result = await adapter.createKey({
         name: trimmed,
         scopes: selectedScopes,
-        expiresInDays,
+        expiresInDays: submittedExpiration,
       });
-      setItems((prev) => [
-        result.record,
-        ...prev.filter((item) => String(item.id) !== String(result.record.id)),
-      ]);
+    } catch (err) {
+      if (createGenRef.current === gen) {
+        setCreateErrorMessage(
+          err instanceof Error ? err.message : "Failed to create API key.",
+        );
+        setCreating(false);
+      }
+      return;
+    }
+
+    commitItems((prev) => [
+      result.record,
+      ...prev.filter((item) => item.id !== result.record.id),
+    ]);
+
+    if (createGenRef.current === gen) {
       setCreatedKey(result.key);
       setHasCopiedSecret(false);
       setConfirmDismissUnCopied(false);
       setKeyName("");
-      onKeyCreated?.(result);
-    } catch (err) {
-      setErrorMessage(
-        err instanceof Error ? err.message : "Failed to create API key.",
-      );
-    } finally {
+      setCreateErrorMessage(null);
       setCreating(false);
     }
+
+    invokeObserver(() => onKeyCreated?.(result));
   };
 
   const handleCopySecret = async () => {
@@ -200,9 +378,14 @@ export function ApiKeysManager({
     }
     const ok = await copyToClipboard(createdKey);
     if (ok) {
+      setCreateErrorMessage(null);
       setHasCopiedSecret(true);
       setConfirmDismissUnCopied(false);
-      onCopy?.(createdKey, "API key");
+      invokeObserver(() => onCopy?.(createdKey, "API key"));
+    } else {
+      setCreateErrorMessage(
+        "Could not copy API key to clipboard. Please copy it manually.",
+      );
     }
   };
 
@@ -210,48 +393,63 @@ export function ApiKeysManager({
     if (!revokeTarget || revoking) {
       return;
     }
+    const target = revokeTarget;
+    const gen = revokeGenRef.current;
     setRevoking(true);
-    setErrorMessage(null);
+    setRevokeErrorMessage(null);
+
     try {
-      await adapter.revokeKey(revokeTarget.id);
-      setItems((prev) =>
-        prev.filter((item) => String(item.id) !== String(revokeTarget.id)),
-      );
-      onKeyRevoked?.(revokeTarget);
-      setRevokeTarget(null);
+      await adapter.revokeKey(target.id);
     } catch (err) {
-      setErrorMessage(
-        err instanceof Error ? err.message : "Could not revoke API key.",
-      );
-    } finally {
+      if (revokeGenRef.current === gen) {
+        setRevokeErrorMessage(
+          err instanceof Error ? err.message : "Could not revoke API key.",
+        );
+        setRevoking(false);
+      }
+      return;
+    }
+
+    commitItems((prev) => prev.filter((item) => item.id !== target.id));
+
+    if (revokeGenRef.current === gen) {
+      setRevokeTarget(null);
+      setRevokeErrorMessage(null);
       setRevoking(false);
     }
+
+    invokeObserver(() => onKeyRevoked?.(target));
   };
 
   const handleToggle = async (record: ApiKeyRecord) => {
-    if (!adapter.toggleKey || togglingId !== null) {
+    if (!adapter.toggleKey || togglingIdsRef.current.has(record.id)) {
       return;
     }
     const nextEnabled = !record.enabled;
-    setTogglingId(record.id);
-    setErrorMessage(null);
+    togglingIdsRef.current.add(record.id);
+    setTogglingIds(new Set(togglingIdsRef.current));
+    setListErrorMessage(null);
+
     try {
       await adapter.toggleKey(record.id, nextEnabled);
-      setItems((prev) =>
-        prev.map((item) =>
-          String(item.id) === String(record.id)
-            ? { ...item, enabled: nextEnabled }
-            : item,
-        ),
-      );
-      onKeyToggled?.(record, nextEnabled);
     } catch (err) {
-      setErrorMessage(
+      setListErrorMessage(
         err instanceof Error ? err.message : "Could not update API key status.",
       );
-    } finally {
-      setTogglingId(null);
+      togglingIdsRef.current.delete(record.id);
+      setTogglingIds(new Set(togglingIdsRef.current));
+      return;
     }
+
+    commitItems((prev) =>
+      prev.map((item) =>
+        item.id === record.id ? { ...item, enabled: nextEnabled } : item,
+      ),
+    );
+    togglingIdsRef.current.delete(record.id);
+    setTogglingIds(new Set(togglingIdsRef.current));
+
+    invokeObserver(() => onKeyToggled?.(record, nextEnabled));
   };
 
   const resolvedDescription =
@@ -296,7 +494,7 @@ export function ApiKeysManager({
       </div>
 
       <div className="p-5">
-        {errorMessage && (
+        {listErrorMessage && (
           <div
             role="alert"
             className={cx(
@@ -304,7 +502,7 @@ export function ApiKeysManager({
               classNames?.error,
             )}
           >
-            {errorMessage}
+            {listErrorMessage}
           </div>
         )}
 
@@ -333,7 +531,8 @@ export function ApiKeysManager({
             )}
           >
             {items.map((record) => {
-              const expired = isApiKeyExpired(record.expiresAt);
+              const expired =
+                now !== null && isApiKeyExpired(record.expiresAt, now);
               const masked = maskApiKey({
                 start: record.start,
                 last4: record.last4,
@@ -342,7 +541,7 @@ export function ApiKeysManager({
 
               return (
                 <div
-                  key={record.id}
+                  key={`${typeof record.id}:${record.id}`}
                   data-slot="api-key-item"
                   className={cx(
                     "flex flex-col justify-between gap-3 p-4 sm:flex-row sm:items-center",
@@ -383,13 +582,18 @@ export function ApiKeysManager({
                       ))}
                       {typeof record.requestCount === "number" && (
                         <span>
-                          {record.requestCount.toLocaleString()} requests
+                          {formatRequestCount(record.requestCount, locale)}{" "}
+                          requests
                         </span>
                       )}
                       {record.expiresAt && (
                         <span>
                           Expires{" "}
-                          {new Date(record.expiresAt).toLocaleDateString()}
+                          {formatExpirationDate(
+                            record.expiresAt,
+                            locale,
+                            timeZone,
+                          )}
                         </span>
                       )}
                     </div>
@@ -399,7 +603,7 @@ export function ApiKeysManager({
                     {adapter.toggleKey && !expired && (
                       <button
                         type="button"
-                        disabled={togglingId === record.id}
+                        disabled={togglingIds.has(record.id)}
                         onClick={() => {
                           void handleToggle(record);
                         }}
@@ -411,7 +615,7 @@ export function ApiKeysManager({
                     <button
                       type="button"
                       aria-label={`Revoke ${record.name}`}
-                      onClick={() => setRevokeTarget(record)}
+                      onClick={() => openRevokeModal(record)}
                       className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-red-300 bg-white px-2.5 text-xs font-medium text-red-700 transition-colors hover:bg-red-50 dark:border-red-800 dark:bg-neutral-900 dark:text-red-300 dark:hover:bg-red-950/40"
                     >
                       <TrashIcon className="size-3.5" />
@@ -433,8 +637,8 @@ export function ApiKeysManager({
             requestCloseCreateModal(false);
           }
         }}
-        closeOnOverlayClick={!createdKey}
-        closeOnEscape={!createdKey}
+        closeOnOverlayClick={!creating && !createdKey}
+        closeOnEscape={!creating && !createdKey}
         title={createdKey ? "Copy your new API key" : "Create API Key"}
         description={
           createdKey
@@ -442,6 +646,18 @@ export function ApiKeysManager({
             : 'Give your key a descriptive name such as "Cursor MCP" or "CI Script".'
         }
       >
+        {createErrorMessage && (
+          <div
+            role="alert"
+            className={cx(
+              "mb-4 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300",
+              classNames?.error,
+            )}
+          >
+            {createErrorMessage}
+          </div>
+        )}
+
         {createdKey ? (
           <div data-slot="api-key-reveal" className="space-y-4">
             <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-950 dark:text-amber-100">
@@ -531,13 +747,13 @@ export function ApiKeysManager({
           >
             <div className="space-y-1.5">
               <label
-                htmlFor="new-api-key-name"
+                htmlFor={keyNameId}
                 className="block text-sm font-medium text-neutral-900 dark:text-neutral-100"
               >
                 Key name
               </label>
               <input
-                id="new-api-key-name"
+                id={keyNameId}
                 required
                 maxLength={80}
                 value={keyName}
@@ -586,13 +802,13 @@ export function ApiKeysManager({
             {expirationOptions.length > 0 && (
               <div className="space-y-1.5">
                 <label
-                  htmlFor="new-api-key-expiration"
+                  htmlFor={expirationId}
                   className="block text-sm font-medium text-neutral-900 dark:text-neutral-100"
                 >
                   Expiration
                 </label>
                 <select
-                  id="new-api-key-expiration"
+                  id={expirationId}
                   value={expiresInDays === null ? "never" : String(expiresInDays)}
                   onChange={(e) => {
                     const val = e.target.value;
@@ -602,7 +818,7 @@ export function ApiKeysManager({
                 >
                   {expirationOptions.map((opt) => (
                     <option
-                      key={opt.label}
+                      key={`${opt.days ?? "never"}:${opt.label}`}
                       value={opt.days === null ? "never" : String(opt.days)}
                     >
                       {opt.label}
@@ -615,7 +831,8 @@ export function ApiKeysManager({
             <div className="flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setCreateOpen(false)}
+                disabled={creating}
+                onClick={() => requestCloseCreateModal(false)}
                 className={BTN_OUTLINE}
               >
                 Cancel
@@ -638,9 +855,11 @@ export function ApiKeysManager({
         open={Boolean(revokeTarget)}
         onOpenChange={(open) => {
           if (!open) {
-            setRevokeTarget(null);
+            closeRevokeModal();
           }
         }}
+        closeOnOverlayClick={!revoking}
+        closeOnEscape={!revoking}
         title="Revoke this API key?"
         description={
           revokeTarget
@@ -648,10 +867,22 @@ export function ApiKeysManager({
             : undefined
         }
       >
+        {revokeErrorMessage && (
+          <div
+            role="alert"
+            className={cx(
+              "mb-4 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300",
+              classNames?.error,
+            )}
+          >
+            {revokeErrorMessage}
+          </div>
+        )}
         <div className="flex justify-end gap-2">
           <button
             type="button"
-            onClick={() => setRevokeTarget(null)}
+            disabled={revoking}
+            onClick={closeRevokeModal}
             className={BTN_OUTLINE}
           >
             Cancel
